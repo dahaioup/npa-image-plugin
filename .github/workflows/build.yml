@@ -1,0 +1,174 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # 插件产物上限 20MB（仓库的插件体积门禁）。
+  MAX_ARTIFACT_MB: "20"
+
+jobs:
+  build:
+    name: ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64：musl 静态（目标机不需要 glibc，也不需要任何 .so）
+          - goos: linux
+            goarch: amd64
+            target: x86_64-unknown-linux-musl
+            rust_target: x86_64-unknown-linux-musl
+            fallback_target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            builder: cargo
+            static_crt: ""
+          # Linux aarch64：zig 交叉编译 musl 静态
+          # （麒麟 V10 / UOS 20 目标机不需要 glibc，也不需要任何 .so）
+          - goos: linux
+            goarch: arm64
+            target: aarch64-unknown-linux-musl
+            rust_target: aarch64-unknown-linux-musl
+            fallback_target: aarch64-unknown-linux-gnu.2.28
+            runner: ubuntu-latest
+            builder: zig
+            static_crt: ""
+          # Windows x86_64：mingw 交叉编译 + 静态 CRT
+          # （静态 CRT 才能在没有装 VC++ 运行时的干净 Windows 上直接跑）
+          - goos: windows
+            goarch: amd64
+            target: x86_64-pc-windows-gnu
+            rust_target: x86_64-pc-windows-gnu
+            fallback_target: x86_64-pc-windows-gnu
+            runner: ubuntu-latest
+            builder: cargo
+            static_crt: "-C target-feature=+crt-static"
+          # macOS：系统库没法静态链，macOS 目标机本身就是开发机，保持常规构建
+          - goos: darwin
+            goarch: amd64
+            target: x86_64-apple-darwin
+            rust_target: x86_64-apple-darwin
+            fallback_target: x86_64-apple-darwin
+            runner: macos-13
+            builder: cargo
+            static_crt: ""
+          - goos: darwin
+            goarch: arm64
+            target: aarch64-apple-darwin
+            rust_target: aarch64-apple-darwin
+            fallback_target: aarch64-apple-darwin
+            runner: macos-14
+            builder: cargo
+            static_crt: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: 装缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 装 zig（Linux aarch64 交叉编译用）
+        if: matrix.builder == 'zig'
+        run: |
+          set -euo pipefail
+          ZIG_VERSION=0.13.0
+          curl -sSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o zig.tar.xz
+          tar -xf zig.tar.xz
+          mv "zig-linux-x86_64-${ZIG_VERSION}" /opt/zig
+          echo "/opt/zig" >> "$GITHUB_PATH"
+          ln -sf /opt/zig/zig /usr/local/bin/zig
+
+      - name: 装 cargo-zigbuild
+        if: matrix.builder == 'zig'
+        run: cargo install cargo-zigbuild --locked
+
+      - name: 装 mingw-w64（Windows 交叉编译用）
+        if: matrix.goos == 'windows'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64
+
+      - name: 装字体（冒烟自检要写字）
+        if: matrix.goos == 'linux' && matrix.builder == 'cargo'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y fonts-dejavu-core
+
+      - name: 编译
+        run: |
+          set -uo pipefail
+          export RUSTFLAGS="${{ matrix.static_crt }}"
+          if [ "${{ matrix.builder }}" = "zig" ]; then
+            cargo zigbuild --release --target ${{ matrix.target }} && exit 0
+            echo "::warning::static target ${{ matrix.target }} failed, falling back to ${{ matrix.fallback_target }}"
+            cargo zigbuild --release --target ${{ matrix.fallback_target }}"
+          else
+            cargo build --release --target ${{ matrix.target }} && exit 0
+            echo "::warning::static target ${{ matrix.target }} failed, falling back to ${{ matrix.fallback_target }}"
+            cargo build --release --target ${{ matrix.fallback_target }}"
+          fi
+          echo "FALLBACK_TARGET=${{ matrix.fallback_target }}" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: 冒烟自检
+        if: matrix.goos == 'linux' && matrix.builder == 'cargo' && matrix.goarch == 'amd64'
+        run: |
+          set -euo pipefail
+          TARGET="${FALLBACK_TARGET:-${{ matrix.target }}}"
+          "target/$TARGET/release/npa-image" selftest
+        shell: bash
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          TARGET="${FALLBACK_TARGET:-${{ matrix.target }}}"
+          # 产物文件名：仓库约定 npa-plugin-<name>_<os>_<arch>
+          NAME="npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}"
+          # 包内的可执行文件名：NPA 安装后落成 <executable>-<goos>-<goarch>，
+          # core 按这个名字找插件进程（internal/plugin/manager.go:149-168），
+          # 所以包里就用这个名字，别用 npa-plugin-image_* 这种。
+          BIN_NAME="npa-image-${{ matrix.goos }}-${{ matrix.goarch }}"
+          BIN="target/$TARGET/release/npa-image"
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            NAME="$NAME.exe"
+            BIN_NAME="$BIN_NAME.exe"
+            cp "$BIN.exe" "$BIN_NAME"
+          else
+            cp "$BIN" "$BIN_NAME"
+            chmod +x "$BIN_NAME"
+          fi
+          tar -czf "$NAME.tar.gz" "$BIN_NAME"
+        shell: bash
+
+      - name: 体积门禁（≤20MB）
+        run: |
+          set -euo pipefail
+          NAME="npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}"
+          SIZE=$(du -k "$NAME.tar.gz" | cut -f1)
+          echo "$NAME.tar.gz = ${SIZE}KB"
+          if [ "$SIZE" -gt $(( $(echo "$MAX_ARTIFACT_MB" | tr -d '"') * 1024 )) ]; then
+            echo "::error::产物超过 ${MAX_ARTIFACT_MB}MB"
+            exit 1
+          fi
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}*
+          if-no-files-found: error

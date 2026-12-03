@@ -1,0 +1,39 @@
+[package]
+name = "npa-image"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "NPA 图像插件：格式转换 / 色彩处理 / 裁剪 / 标注绘制 / 模板匹配 / 取色块"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# 图像编解码：全部是纯 Rust 实现（jpeg→zune-jpeg、png→png、webp→image-webp、
+# tiff→tiff、gif→gif、bmp→bmp），零 CGO → 交叉编译不需要 zig/原生工具链。
+# 注意：webp 只有解码没有编码（image 0.25 的 webp feature 仅实现 decode）。
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "webp",
+    "tiff",
+    "gif",
+    "bmp",
+] }
+# imageproc 0.25.1：模板匹配（OpenCV matchTemplate 四种评分的 Rust 实现）、
+# 积分图、连通域、形态学、绘制。MIT 许可。
+imageproc = { version = "0.25", default-features = false, features = ["rayon"] }
+# 字体加载（纯 Rust 解析 TTF/OTF/TTC，不需要 fontconfig）。
+ab_glyph = "0.2"
+# 本地 MCP 端点用的最小 HTTP 栈。刻意不用 TLS：本插件的 MCP 只监听回环，
+# 由 NPA 代理出去（/plugins/image/mcp），省掉 openssl/rustls 的交叉编译负担。
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true

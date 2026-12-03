@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "npa-image",
+      "name": "NPA 图像插件",
+      "version": "0.1.0",
+      "description": "格式转换 / 色彩处理 / 裁剪 / 标注绘制 / 矢量绘制 / 模板匹配 / 取色块",
+      "kind": "plugin",
+      "capabilities": ["image.convert", "image.color", "image.crop", "image.annotate", "image.draw", "image.match", "image.find_color"],
+      "install": {
+        "dir": "plugins/image",
+        "executable": "npa-image"
+      },
+      "requires": [],
+      "artifacts": [
+        {
+          "os": "linux",
+          "arch": "amd64",
+          "url": "https://example.invalid/npa-image/npa-plugin-image_linux_amd64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0,
+          "format": "tar.gz"
+        },
+        {
+          "os": "linux",
+          "arch": "arm64",
+          "url": "https://example.invalid/npa-image/npa-plugin-image_linux_arm64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0,
+          "format": "tar.gz"
+        },
+        {
+          "os": "windows",
+          "arch": "amd64",
+          "url": "https://example.invalid/npa-image/npa-plugin-image_windows_amd64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0,
+          "format": "tar.gz"
+        },
+        {
+          "os": "darwin",
+          "arch": "amd64",
+          "url": "https://example.invalid/npa-image/npa-plugin-image_darwin_amd64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0,
+          "format": "tar.gz"
+        },
+        {
+          "os": "darwin",
+          "arch": "arm64",
+          "url": "https://example.invalid/npa-image/npa-plugin-image_darwin_arm64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 0,
+          "format": "tar.gz"
+        }
+      ]
+    }
+  ]
+}
