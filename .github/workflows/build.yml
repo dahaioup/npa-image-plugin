@@ -9,7 +9,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # 插件产物上限 20MB（仓库的插件体积门禁）。
+  # 插件产物上限 20MB（纯 Rust 实现，产物在 1MB 量级）。
   MAX_ARTIFACT_MB: "20"
 
 jobs:
@@ -25,7 +25,6 @@ jobs:
             goarch: amd64
             target: x86_64-unknown-linux-musl
             rust_target: x86_64-unknown-linux-musl
-            fallback_target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             builder: cargo
             static_crt: ""
@@ -35,7 +34,6 @@ jobs:
             goarch: arm64
             target: aarch64-unknown-linux-musl
             rust_target: aarch64-unknown-linux-musl
-            fallback_target: aarch64-unknown-linux-gnu.2.28
             runner: ubuntu-latest
             builder: zig
             static_crt: ""
@@ -45,7 +43,6 @@ jobs:
             goarch: amd64
             target: x86_64-pc-windows-gnu
             rust_target: x86_64-pc-windows-gnu
-            fallback_target: x86_64-pc-windows-gnu
             runner: ubuntu-latest
             builder: cargo
             static_crt: "-C target-feature=+crt-static"
@@ -54,7 +51,6 @@ jobs:
             goarch: amd64
             target: x86_64-apple-darwin
             rust_target: x86_64-apple-darwin
-            fallback_target: x86_64-apple-darwin
             runner: macos-13
             builder: cargo
             static_crt: ""
@@ -62,7 +58,6 @@ jobs:
             goarch: arm64
             target: aarch64-apple-darwin
             rust_target: aarch64-apple-darwin
-            fallback_target: aarch64-apple-darwin
             runner: macos-14
             builder: cargo
             static_crt: ""
@@ -90,10 +85,21 @@ jobs:
           mv "zig-linux-x86_64-${ZIG_VERSION}" /opt/zig
           echo "/opt/zig" >> "$GITHUB_PATH"
           ln -sf /opt/zig/zig /usr/local/bin/zig
+          zig version
 
       - name: 装 cargo-zigbuild
         if: matrix.builder == 'zig'
         run: cargo install cargo-zigbuild --locked
+
+      - name: 装 musl 工具链（x86_64 musl 目标链接用）
+        # x86_64-unknown-linux-musl 想用系统的 musl-gcc 链接就需要 musl-tools；
+        # 没有它就退回 rust 自带的自包含链接（见下面「编译」步的回落分支）。
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          musl-gcc --version
 
       - name: 装 mingw-w64（Windows 交叉编译用）
         if: matrix.goos == 'windows'
@@ -101,9 +107,10 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y mingw-w64
+          x86_64-w64-mingw32-gcc --version
 
       - name: 装字体（冒烟自检要写字）
-        if: matrix.goos == 'linux' && matrix.builder == 'cargo'
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -111,57 +118,174 @@ jobs:
 
       - name: 编译
         run: |
-          set -uo pipefail
-          export RUSTFLAGS="${{ matrix.static_crt }}"
+          set -euo pipefail
+          BASE_RUSTFLAGS="${{ matrix.static_crt }}"
+          export RUSTFLAGS="$BASE_RUSTFLAGS"
           if [ "${{ matrix.builder }}" = "zig" ]; then
-            cargo zigbuild --release --target ${{ matrix.target }} && exit 0
-            echo "::warning::static target ${{ matrix.target }} failed, falling back to ${{ matrix.fallback_target }}"
-            cargo zigbuild --release --target ${{ matrix.fallback_target }}"
+            BUILD_CMD="cargo zigbuild"
           else
-            cargo build --release --target ${{ matrix.target }} && exit 0
-            echo "::warning::static target ${{ matrix.target }} failed, falling back to ${{ matrix.fallback_target }}"
-            cargo build --release --target ${{ matrix.fallback_target }}"
+            BUILD_CMD="cargo build"
           fi
-          echo "FALLBACK_TARGET=${{ matrix.fallback_target }}" >> "$GITHUB_ENV"
+
+          # build_one <target>：编译单个目标。
+          # 只有「编译成功」且「产物真的存在」才算这个目标成功。
+          #
+          # 以前这里是 `set -uo pipefail`（漏了 -e）加上 `cargo build ... && exit 0`
+          # 的伪 fallback：编译失败会被伪造成成功，日志里连一条 cargo 输出都没有，
+          # 后面的步骤拿着不存在的产物才炸（windows 报 cp: cannot stat ...，
+          # linux-amd64 报 No such file or directory / 退出码 127）。
+          build_one() {
+            local t="$1"
+            local rc=0
+            echo "::group::$BUILD_CMD --release --target $t"
+            $BUILD_CMD --release --target "$t" || rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::error::目标 $t 编译失败（退出码 $rc）"
+              return 1
+            fi
+            if [ ! -f "target/$t/release/npa-image" ] && [ ! -f "target/$t/release/npa-image.exe" ]; then
+              echo "::error::目标 $t 编译结束但产物不存在（target/$t/release/npa-image）"
+              return 1
+            fi
+            echo "::notice::目标 $t 编译成功"
+            BUILT_TARGET="$t"
+            echo "BUILT_TARGET=$t" >> "$GITHUB_ENV"
+            return 0
+          }
+
+          case "${{ matrix.goos }}-${{ matrix.goarch }}" in
+            linux-amd64)
+              # 首选：musl 静态 + musl-tools 的 musl-gcc 链接
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+              export RUSTFLAGS="$BASE_RUSTFLAGS -C link-self-contained=no"
+              if build_one x86_64-unknown-linux-musl; then
+                :
+              else
+                # 回落一：rust 自带的自包含 musl 链接（不依赖 musl-tools）
+                unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+                export RUSTFLAGS="$BASE_RUSTFLAGS"
+                if build_one x86_64-unknown-linux-musl; then
+                  :
+                else
+                  # 回落二：gnu 目标（依赖目标机 glibc，只作最后保底）
+                  if build_one x86_64-unknown-linux-gnu; then
+                    :
+                  else
+                    echo "::error::x86_64 的 musl / gnu 目标都没编出来"
+                    exit 1
+                  fi
+                fi
+              fi
+              ;;
+            linux-arm64)
+              # zig 交叉编译：musl 静态优先，退回到 glibc 2.28 基线
+              if build_one aarch64-unknown-linux-musl; then
+                :
+              else
+                if build_one aarch64-unknown-linux-gnu.2.28; then
+                  :
+                else
+                  echo "::error::aarch64 的 musl / gnu.2.28 目标都没编出来"
+                  exit 1
+                fi
+              fi
+              ;;
+            windows-amd64)
+              # 静态 CRT 优先；万一静态 CRT 编不过，退回动态 CRT（目标机需要装 VC++ 运行时）
+              export RUSTFLAGS="$BASE_RUSTFLAGS"
+              if build_one x86_64-pc-windows-gnu; then
+                :
+              else
+                export RUSTFLAGS=""
+                if build_one x86_64-pc-windows-gnu; then
+                  :
+                else
+                  echo "::error::windows 目标编译失败"
+                  exit 1
+                fi
+              fi
+              ;;
+            *)
+              build_one "${{ matrix.target }}"
+              ;;
+          esac
+
+          # 最后的硬校验：产物必须真的存在，否则直接失败。
+          if [ -z "${BUILT_TARGET:-}" ]; then
+            echo "::error::没有成功构建的目标"
+            exit 1
+          fi
+          if [ ! -f "target/$BUILT_TARGET/release/npa-image" ] && \
+             [ ! -f "target/$BUILT_TARGET/release/npa-image.exe" ]; then
+            echo "::error::产物不存在：target/$BUILT_TARGET/release/npa-image"
+            exit 1
+          fi
+          echo "::notice::最终目标：$BUILT_TARGET"
         shell: bash
 
       - name: 冒烟自检
-        if: matrix.goos == 'linux' && matrix.builder == 'cargo' && matrix.goarch == 'amd64'
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: |
           set -euo pipefail
-          TARGET="${FALLBACK_TARGET:-${{ matrix.target }}}"
-          "target/$TARGET/release/npa-image" selftest
+          # 按实际构建出来的目标定位产物，不按矩阵变量猜。
+          TARGET="${BUILT_TARGET:-}"
+          if [ -z "$TARGET" ]; then
+            echo "::error::没有成功构建的目标，冒烟自检无法进行"
+            exit 1
+          fi
+          BIN="target/$TARGET/release/npa-image"
+          if [ ! -x "$BIN" ]; then
+            echo "::error::冒烟自检找不到可执行文件：$BIN"
+            exit 1
+          fi
+          echo "自检目标：$TARGET"
+          "$BIN" selftest
         shell: bash
 
       - name: 打包
         run: |
           set -euo pipefail
-          TARGET="${FALLBACK_TARGET:-${{ matrix.target }}}"
+          TARGET="${BUILT_TARGET:-}"
+          if [ -z "$TARGET" ]; then
+            echo "::error::没有成功构建的目标，拒绝打包"
+            exit 1
+          fi
           # 产物文件名：仓库约定 npa-plugin-<name>_<os>_<arch>
           NAME="npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}"
           # 包内的可执行文件名：NPA 安装后落成 <executable>-<goos>-<goarch>，
           # core 按这个名字找插件进程（internal/plugin/manager.go:149-168），
           # 所以包里就用这个名字，别用 npa-plugin-image_* 这种。
           BIN_NAME="npa-image-${{ matrix.goos }}-${{ matrix.goarch }}"
-          BIN="target/$TARGET/release/npa-image"
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            NAME="$NAME.exe"
             BIN_NAME="$BIN_NAME.exe"
-            cp "$BIN.exe" "$BIN_NAME"
+            SRC="target/$TARGET/release/npa-image.exe"
           else
-            cp "$BIN" "$BIN_NAME"
-            chmod +x "$BIN_NAME"
+            SRC="target/$TARGET/release/npa-image"
           fi
+          if [ ! -f "$SRC" ]; then
+            echo "::error::产物不存在：$SRC"
+            exit 1
+          fi
+          rm -f "$BIN_NAME"
+          cp "$SRC" "$BIN_NAME"
+          chmod +x "$BIN_NAME" 2>/dev/null || true
           tar -czf "$NAME.tar.gz" "$BIN_NAME"
+          ls -la "$NAME.tar.gz"
         shell: bash
 
       - name: 体积门禁（≤20MB）
         run: |
           set -euo pipefail
-          NAME="npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}"
-          SIZE=$(du -k "$NAME.tar.gz" | cut -f1)
-          echo "$NAME.tar.gz = ${SIZE}KB"
-          if [ "$SIZE" -gt $(( $(echo "$MAX_ARTIFACT_MB" | tr -d '"') * 1024 )) ]; then
+          ART="npa-plugin-image_${{ matrix.goos }}_${{ matrix.goarch }}.tar.gz"
+          if [ ! -f "$ART" ]; then
+            echo "::error::产物不存在：$ART"
+            exit 1
+          fi
+          SIZE=$(du -k "$ART" | cut -f1)
+          echo "$ART = ${SIZE}KB"
+          LIMIT=$(( $(echo "$MAX_ARTIFACT_MB" | tr -d '"') * 1024 ))
+          if [ "$SIZE" -gt "$LIMIT" ]; then
             echo "::error::产物超过 ${MAX_ARTIFACT_MB}MB"
             exit 1
           fi
